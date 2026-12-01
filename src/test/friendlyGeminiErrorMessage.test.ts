@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { friendlyGeminiErrorMessage } from '../../server/geminiErrors';
+import { friendlyGeminiErrorMessage, isNetworkError } from '../../server/geminiErrors';
 
 describe('friendlyGeminiErrorMessage', () => {
   it('explica claramente cuando falta la API key', () => {
@@ -32,5 +32,19 @@ describe('friendlyGeminiErrorMessage', () => {
     const msg = friendlyGeminiErrorMessage({});
     expect(typeof msg).toBe('string');
     expect(msg.length).toBeGreaterThan(0);
+  });
+
+  it('detecta "fetch failed" como error de red, con el código real de la causa', () => {
+    const err: any = new TypeError('fetch failed');
+    err.cause = { code: 'ECONNRESET' };
+    expect(isNetworkError(err)).toBe(true);
+    const msg = friendlyGeminiErrorMessage(err);
+    expect(msg).toContain('ECONNRESET');
+    expect(msg).toContain('Reintentar');
+  });
+
+  it('no trata un error de API normal como error de red', () => {
+    expect(isNetworkError(new Error('400 INVALID_ARGUMENT'))).toBe(false);
+    expect(isNetworkError(new Error('AUTH_INVALID_KEY'))).toBe(false);
   });
 });
