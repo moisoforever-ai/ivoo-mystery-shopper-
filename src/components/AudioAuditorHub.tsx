@@ -10,7 +10,9 @@ import {
 } from '../types';
 import { IVOO_CRITERIA, getCriterionStatus, getStatusColorClasses, getLevelBadgeClasses, getOverallLevel, getLevelDisplayName } from '../data/criteria';
 import { transcribeAndAuditAudioWithGemini, regradeTranscriptWithGemini } from '../services/geminiAudioService';
-import { parseAudioFilename, normalizeEvaluation } from '../utils/evaluationHelpers';
+import { parseAudioFilename, normalizeEvaluation, extractMonthPeriod } from '../utils/evaluationHelpers';
+import { syncQueue, loadQueue, requestPersistentStorage } from '../services/audioQueueStorage';
+import { EditAudioItemModal, AudioItemEditableFields } from './EditAudioItemModal';
 import { IVOO_DRIVE_FOLDER_ID, DEFAULT_DRIVE_FILES } from '../services/googleDriveService';
 import { resetToFactoryData } from '../services/storageManager';
 import { ConfirmModal } from './ConfirmModal';
@@ -45,6 +47,8 @@ import {
   RefreshCw,
   FolderOpen,
   RotateCcw,
+  Pencil,
+  HardDrive,
 } from 'lucide-react';
 
 interface AudioAuditorHubProps {
@@ -64,6 +68,10 @@ interface LoadedAudioItem {
   brand: BrandType;
   city: string;
   recordingDate: string;
+  /** Vendedor escrito a mano (si está vacío lo detecta la IA). */
+  seller?: string;
+  /** Campos que el usuario editó a mano: la IA no los puede sobrescribir al auditar. */
+  lockedFields?: Array<'storeName' | 'city' | 'seller'>;
   file?: File;
   objectUrl?: string;
   driveLink?: string;
@@ -100,6 +108,15 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
   const [activeAudioId, setActiveAudioId] = useState<string>(() => {
     return loadedAudios[0]?.id || '';
   });
+
+  // ---- Autoguardado de la cola (IndexedDB) ----
+  // La cola se restaura al abrir la página y se guarda sola con cada cambio, para poder cerrar
+  // y retomar después (p. ej. cuando se agotan los tokens de Gemini).
+  const [queueHydrated, setQueueHydrated] = useState(false);
+  const [autosaveStatus, setAutosaveStatus] = useState<{ ok: boolean; error?: string } | null>(null);
+  const loadedAudiosRef = useRef<LoadedAudioItem[]>([]);
+  const activeAudioIdRef = useRef('');
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
 
   // In-app confirmation dialog (sandbox-safe, replaces window.confirm)
   const [confirmDialog, setConfirmDialog] = useState<{
@@ -172,6 +189,84 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
       setLocalTranscript(currentEvaluation.transcript || []);
     }
   }, [currentEvaluation?.id]);
+
+  loadedAudiosRef.current = loadedAudios;
+  activeAudioIdRef.current = activeAudioId;
+
+  // Restore the saved queue once, on mount.
+  useEffect(() => {
+    let cancelled = false;
+    void requestPersistentStorage();
+    (async () => {
+      const saved = await loadQueue<LoadedAudioItem>();
+      if (cancelled) return;
+      if (saved && saved.items.length > 0) {
+        const restored: LoadedAudioItem[] = saved.items.map((raw) => {
+          let objectUrl: string | undefined;
+          if (raw.file) {
+            try {
+              objectUrl = URL.createObjectURL(raw.file);
+            } catch {
+              objectUrl = undefined;
+            }
+          }
+          // A recording that was mid-audit when the page closed is simply pending again.
+          const wasProcessing = raw.status === 'processing';
+          return {
+            ...(raw as LoadedAudioItem),
+            objectUrl,
+            status: wasProcessing ? 'ready' : raw.status,
+            progressStage: undefined,
+          };
+        });
+        setLoadedAudios((prev) => {
+          const prevIds = new Set(prev.map((p) => p.id));
+          return [...prev, ...restored.filter((r) => !prevIds.has(r.id))];
+        });
+        setActiveAudioId((cur) =>
+          cur || (restored.some((r) => r.id === saved.activeId) ? saved.activeId : restored[0].id)
+        );
+        const pending = restored.filter((r) => r.status === 'ready' || r.status === 'error').length;
+        setSaveSuccessMsg(
+          `Se recuperó tu sesión anterior: ${restored.length} nota(s) de voz${
+            pending > 0 ? `, ${pending} por auditar` : ''
+          }.`
+        );
+        setTimeout(() => setSaveSuccessMsg(null), 6000);
+      }
+      setQueueHydrated(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Save the queue (debounced) whenever it changes — only after the restore finished, so an
+  // empty initial state can never overwrite what was saved.
+  useEffect(() => {
+    if (!queueHydrated) return;
+    const t = setTimeout(() => {
+      void syncQueue(loadedAudios, activeAudioId).then(setAutosaveStatus);
+    }, 600);
+    return () => clearTimeout(t);
+  }, [loadedAudios, activeAudioId, queueHydrated]);
+
+  // Last-chance save when the tab is closed or hidden.
+  useEffect(() => {
+    if (!queueHydrated) return;
+    const flush = () => {
+      void syncQueue(loadedAudiosRef.current, activeAudioIdRef.current);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [queueHydrated]);
 
   // Reset playback when switching active audio
   useEffect(() => {
@@ -315,6 +410,57 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
     });
   };
 
+  // Apply manual edits from the edit dialog. If the recording was already audited, its
+  // evaluation (and therefore the reports) gets the same data.
+  const editingItem = editingItemId ? loadedAudios.find((a) => a.id === editingItemId) : undefined;
+
+  const handleEditItemSave = (values: AudioItemEditableFields) => {
+    if (!editingItem) return;
+    const old = editingItem;
+    const locked = new Set(old.lockedFields || []);
+    if (values.storeName !== old.storeName) locked.add('storeName');
+    if (values.city !== old.city) locked.add('city');
+    if (values.seller !== (old.seller || '')) {
+      if (values.seller) locked.add('seller');
+      else locked.delete('seller');
+    }
+
+    setLoadedAudios((prev) =>
+      prev.map((a) =>
+        a.id === old.id
+          ? {
+              ...a,
+              name: values.name,
+              storeName: values.storeName,
+              city: values.city,
+              recordingDate: values.recordingDate,
+              brand: values.brand,
+              seller: values.seller || undefined,
+              lockedFields: Array.from(locked),
+            }
+          : a
+      )
+    );
+
+    const linkedEval = evaluations.find((e) => e.id === old.id || e.audioDriveId === old.id);
+    if (linkedEval) {
+      onUpdateEvaluation({
+        ...linkedEval,
+        storeName: values.storeName,
+        city: values.city,
+        recordingDate: values.recordingDate,
+        brand: values.brand,
+        brandCategory: values.brand === 'IVOO' ? 'IVOO' : 'COMPETENCIA',
+        monthPeriod: extractMonthPeriod(values.recordingDate).key,
+        seller: values.seller || linkedEval.seller,
+      });
+    }
+
+    setEditingItemId(null);
+    setSaveSuccessMsg(`Datos de "${values.storeName}" actualizados.`);
+    setTimeout(() => setSaveSuccessMsg(null), 3500);
+  };
+
   // Start fresh blank batch / clear previous evaluations
   const handleStartFreshBatch = () => {
     setConfirmDialog({
@@ -384,7 +530,23 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
   // Run Gemini Audit on a single audio item. Returns whether it succeeded, so batch runs can
   // react to specific failure types (e.g. stop early on quota exhaustion) instead of blindly
   // continuing through the rest of the queue.
-  const auditSingleItem = async (item: LoadedAudioItem): Promise<{ success: boolean; error?: string }> => {
+  const auditSingleItem = async (itemArg: LoadedAudioItem): Promise<{ success: boolean; error?: string }> => {
+    // Batches hold a snapshot of the item taken when they started; take the data the user may
+    // have edited since then (store, city, date, seller, brand) from the live queue.
+    const fresh = loadedAudiosRef.current.find((a) => a.id === itemArg.id);
+    const item: LoadedAudioItem = fresh
+      ? {
+          ...itemArg,
+          name: fresh.name,
+          storeName: fresh.storeName,
+          city: fresh.city,
+          recordingDate: fresh.recordingDate,
+          brand: fresh.brand,
+          seller: fresh.seller,
+          lockedFields: fresh.lockedFields,
+        }
+      : itemArg;
+
     // Never fabricate an evaluation: without a real attached audio file there is nothing to
     // transcribe or audit. Mark it as needing attention instead of inventing a result.
     if (!item.file) {
@@ -444,10 +606,13 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
       const updatedEval: StoreEvaluation = {
         id: item.id.startsWith('local_') ? item.id : (existingEvalForItem?.id || item.id),
         identifier: (existingEvalForItem?.identifier || item.brand.substring(0, 3) + '-' + item.city.substring(0, 3)).toUpperCase(),
-        storeName: result.storeName || item.storeName,
+        // Datos escritos a mano por el usuario tienen prioridad sobre lo que detecta la IA.
+        storeName: item.lockedFields?.includes('storeName') ? item.storeName : result.storeName || item.storeName,
         brand: item.brand,
-        city: result.city || item.city,
-        seller: result.seller || 'Asesor Comercial',
+        brandCategory: item.brand === 'IVOO' ? 'IVOO' : 'COMPETENCIA',
+        monthPeriod: extractMonthPeriod(item.recordingDate).key,
+        city: item.lockedFields?.includes('city') ? item.city : result.city || item.city,
+        seller: item.seller?.trim() ? item.seller.trim() : result.seller || 'Asesor Comercial',
         recordingDate: item.recordingDate,
         duration: result.duration || '12:30',
         score: result.score,
@@ -553,7 +718,7 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
         setBatchWarningMsg(
           `Se detuvo la auditoría automática: se agotó la cuota disponible de Gemini. ` +
             `Se procesaron ${processedCount} de ${withFile.length} audios${remaining > 0 ? ` — quedan ${remaining} pendientes` : ''}. ` +
-            `Espera unos minutos (o revisa tu plan de la API) y vuelve a intentar con "Auditar Todo".`
+            `Tus audios pendientes quedan guardados en este navegador: puedes cerrar la página y retomar cuando se renueve la cuota, con "Auditar" o "Reintentar".`
         );
         setTimeout(() => setBatchWarningMsg(null), 12000);
       }
@@ -911,6 +1076,25 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
                   {auditedCount} auditadas • {pendingCount} pendientes
                   {erroredCount > 0 && <span className="text-rose-600"> • {erroredCount} con error</span>}
                 </div>
+                {queueHydrated && loadedAudios.length > 0 && (
+                  autosaveStatus && !autosaveStatus.ok ? (
+                    <div
+                      className="text-[11px] text-rose-700 font-semibold mt-1 flex items-start gap-1"
+                      data-testid="autosave-status"
+                    >
+                      <AlertCircle className="w-3 h-3 mt-0.5 shrink-0" />
+                      <span>No se pudo autoguardar: {autosaveStatus.error}</span>
+                    </div>
+                  ) : (
+                    <div
+                      className="text-[11px] text-emerald-700 mt-1 flex items-center gap-1"
+                      data-testid="autosave-status"
+                    >
+                      <HardDrive className="w-3 h-3" />
+                      <span>Autoguardado en este navegador</span>
+                    </div>
+                  )
+                )}
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -1105,6 +1289,18 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
 
                       <div className="flex items-center gap-1.5">
                         <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingItemId(item.id);
+                          }}
+                          className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded cursor-pointer transition-all"
+                          title="Editar nombre, fecha, vendedor y demás datos"
+                          aria-label={`Editar datos de ${item.storeName}`}
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+
+                        <button
                           onClick={(e) => handleTriggerAttachToItem(item.id, e)}
                           className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded cursor-pointer transition-all"
                           title="Adjuntar o cambiar archivo de audio"
@@ -1179,6 +1375,15 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
 
               {/* Action Buttons */}
               <div className="flex items-center gap-2">
+                {activeItem && (
+                  <button
+                    onClick={() => setEditingItemId(activeItem.id)}
+                    className="flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 rounded-xl text-xs font-bold border border-slate-700 cursor-pointer transition-all"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Editar datos</span>
+                  </button>
+                )}
                 <button
                   onClick={() => activeItem && auditSingleItem(activeItem)}
                   disabled={isAuditingActive}
@@ -1628,6 +1833,26 @@ export const AudioAuditorHub: React.FC<AudioAuditorHubProps> = ({
 
         </div>
       </div>
+
+      {editingItem && (
+        <EditAudioItemModal
+          key={editingItem.id}
+          initial={{
+            name: editingItem.name,
+            storeName: editingItem.storeName,
+            seller:
+              editingItem.seller ||
+              evaluations.find((e) => e.id === editingItem.id || e.audioDriveId === editingItem.id)?.seller ||
+              '',
+            city: editingItem.city,
+            recordingDate: editingItem.recordingDate,
+            brand: editingItem.brand,
+          }}
+          alreadyAudited={editingItem.status === 'audited'}
+          onSave={handleEditItemSave}
+          onClose={() => setEditingItemId(null)}
+        />
+      )}
 
       {/* In-app Confirmation Modal (Sandbox safe) */}
       <ConfirmModal
