@@ -3,7 +3,7 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type, createPartFromUri } from "@google/genai";
 import dotenv from "dotenv";
-import { friendlyGeminiErrorMessage } from "./server/geminiErrors";
+import { friendlyGeminiErrorMessage, isNetworkError } from "./server/geminiErrors";
 
 dotenv.config();
 
@@ -62,6 +62,28 @@ interface UploadSession {
 }
 
 const uploadSessions = new Map<string, UploadSession>();
+
+// Files API calls (upload / status) go over the network too and used to fail on the first blip
+// with a bare "fetch failed". Retry only network-level errors a few times with backoff.
+async function withNetworkRetry<T>(label: string, fn: () => Promise<T>, attempts = 3): Promise<T> {
+  let lastErr: any;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      lastErr = err;
+      if (!isNetworkError(err) || i === attempts) break;
+      const delay = 1500 * i + Math.random() * 500;
+      console.warn(
+        `[Gemini Red] ${label} falló por red (intento ${i}/${attempts}): ${err?.message}` +
+          (err?.cause ? ` | causa: ${err.cause?.code || ""} ${err.cause?.message || ""}` : "") +
+          ` — reintentando en ${Math.round(delay)}ms`
+      );
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+  throw lastErr;
+}
 
 // Helper function to call Gemini with exponential backoff retries and fallback models for high-demand 503/429 mitigation
 async function generateContentWithFallback(params: {
@@ -124,9 +146,13 @@ async function generateContentWithFallback(params: {
           errMsg.includes("high demand") ||
           errMsg.includes("UNAVAILABLE") ||
           errMsg.includes("RESOURCE_EXHAUSTED") ||
-          errMsg.includes("overloaded");
+          errMsg.includes("overloaded") ||
+          isNetworkError(err);
 
-        console.warn(`[Gemini Advertencia] ${modelName} falló (intento ${attempts}): ${errMsg}`);
+        console.warn(
+          `[Gemini Advertencia] ${modelName} falló (intento ${attempts}): ${errMsg}` +
+            (err?.cause ? ` | causa: ${err.cause?.code || ""} ${err.cause?.message || ""}` : "")
+        );
 
         if (isTransient && attempts < maxAttempts) {
           const delayMs = Math.min(1500 * Math.pow(2, attempts) + Math.random() * 500, 8000);
@@ -322,10 +348,12 @@ async function executeGeminiAudioAudit(params: {
     console.log(`[Gemini Engine] Subiendo audio (${normalizedMime}, ${Math.round(audioBuffer.length / 1024)} KB) a Gemini Files API para ${storeName}...`);
 
     const audioBlob = new Blob([audioBuffer], { type: normalizedMime });
-    let uploadedFile = await client.files.upload({
-      file: audioBlob,
-      config: { mimeType: normalizedMime },
-    });
+    let uploadedFile = await withNetworkRetry("Subida a Files API", () =>
+      client.files.upload({
+        file: audioBlob,
+        config: { mimeType: normalizedMime },
+      })
+    );
     uploadedFileName = uploadedFile.name;
 
     // Gemini processes larger audio files asynchronously — poll until it's ready to use.
@@ -335,7 +363,9 @@ async function executeGeminiAudioAudit(params: {
     while (uploadedFile.state === "PROCESSING" && waited < MAX_POLL_MS) {
       await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
       waited += POLL_INTERVAL_MS;
-      uploadedFile = await client.files.get({ name: uploadedFile.name! });
+      uploadedFile = await withNetworkRetry("Consulta de estado del archivo", () =>
+        client.files.get({ name: uploadedFile.name! })
+      );
     }
 
     if (uploadedFile.state === "FAILED") {
