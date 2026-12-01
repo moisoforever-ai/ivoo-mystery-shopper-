@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { StoreEvaluation, CriterionScore } from '../types';
+import { extractBrand, extractMonthPeriod } from '../utils/evaluationHelpers';
 import { IVOO_CRITERIA, getCriterionStatus, getStatusColorClasses, getLevelBadgeClasses, getOverallLevel, getLevelDisplayName } from '../data/criteria';
 import {
   X,
@@ -118,8 +119,14 @@ export const EditEvaluationModal: React.FC<EditEvaluationModalProps> = ({
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    // Keep the derived fields in sync with what was edited, so reports group the visit under the
+    // right month and brand.
+    const storeChanged = storeName !== evaluation.storeName;
+    const derivedBrand = storeChanged ? extractBrand(storeName) : null;
     const updatedEval: StoreEvaluation = {
       ...evaluation,
+      ...(derivedBrand ? { brand: derivedBrand.brand, brandCategory: derivedBrand.brandCategory } : {}),
+      ...(recordingDate !== evaluation.recordingDate ? { monthPeriod: extractMonthPeriod(recordingDate).key } : {}),
       storeName,
       identifier,
       city,
